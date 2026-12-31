@@ -5,10 +5,15 @@
 //! the warnings, and the match. Confusing brackets and a too-big interval
 //! that the regex compiler skipped are DFA failures and may follow a warning.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashSet;
 
 const DUP_MAX: i32 = 32767;
 const PAREN_LIMIT: usize = 16384;
+/// Deepest node nesting. The passes over the tree recurse once per level.
+const DEPTH_LIMIT: usize = 16384;
+/// Most matcher states one pattern may expand to. `(((ab){1000,}){1000,}){1000,}` needs billions.
+/// A pattern that is long without repeating anything may have more.
+const STATE_LIMIT: u64 = 1 << 20;
 
 const BADPAT: &str = "Invalid regular expression";
 const EBRACK: &str = "Unmatched [, [^, [:, [., or [=";
@@ -25,6 +30,7 @@ const ESIZE: &str = "Regular expression too big";
 const DFA_ESIZE: &str = "regular expression too big";
 const CONFUSING: &str = "character class syntax is [[:space:]], not [:space:]";
 const STACK: &str = "stack overflow";
+const EXHAUSTED: &str = "Memory exhausted";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Warning {
@@ -57,7 +63,7 @@ pub struct CompileError {
     pub warnings: Vec<Warning>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Class {
     bits: [u64; 4],
     neg: bool,
@@ -120,28 +126,15 @@ enum Op {
     Save(u8),
     BackRef(u8),
     Match,
-    Run {
-        kind: RunKind,
-        min: u32,
-        max: u32,
-    },
-    SetRep(u32),
-    RepSplit { min: u32, max: u32, exit_pc: u32 },
-    IncRep,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum RunKind {
-    Byte(u8),
-    Any,
-    Class(u32),
 }
 
 pub struct Regex {
     literal: Option<Vec<u8>>,
-    ops: Vec<Op>,
-    classes: Vec<Class>,
-    has_backref: bool,
+    /// Each back-reference stands for `.*` here, so this program matches
+    /// whatever `exact` matches, and possibly more.
+    loose: Prog,
+    /// Set only when the pattern has a back-reference.
+    exact: Option<Prog>,
     nullable: bool,
     warnings: Vec<Warning>,
 }
@@ -160,8 +153,14 @@ pub fn compile(pattern: &[u8], extended: bool) -> Result<Regex, CompileError> {
         });
     }
     match dfa_parse(pattern, extended) {
-        Ok((node, warnings, has_backref)) => {
-            Ok(finish(node, warnings, has_backref))
+        Ok((node, warnings, refs)) => {
+            if states(&node) > STATE_LIMIT.max(4 * pattern.len() as u64) {
+                return Err(CompileError {
+                    message: EXHAUSTED,
+                    warnings,
+                });
+            }
+            Ok(finish(node, warnings, refs))
         }
         Err((warnings, message)) => Err(CompileError { message, warnings }),
     }
@@ -187,34 +186,63 @@ pub fn leftmost_longest_from(
     ignore_case: bool,
     min_start: usize,
 ) -> Option<(usize, usize)> {
-    if min_start > text.len() {
+    leftmost_longest_within(re, text, ignore_case, min_start, text.len())
+}
+
+/// Like `leftmost_longest_from`, for a match that ends at `max_end` or before.
+/// Anchors still see the whole of `text`: `$` does not match at `max_end`.
+pub fn leftmost_longest_within(
+    re: &Regex,
+    text: &[u8],
+    ignore_case: bool,
+    min_start: usize,
+    max_end: usize,
+) -> Option<(usize, usize)> {
+    if min_start > max_end {
         return None;
     }
     if let Some(lit) = &re.literal {
-        return find_lit(text, lit, ignore_case, min_start);
+        return find_lit(&text[..max_end], lit, ignore_case, min_start);
     }
-    if re.has_backref {
-        return back_search(re, text, ignore_case, min_start);
+    let span = thompson(&re.loose, text, ignore_case, min_start, max_end)?;
+    match &re.exact {
+        None => Some(span),
+        // No match can start before the loose one.
+        Some(prog) => (span.0..=max_end)
+            .find_map(|start| Some((start, back_longest(prog, text, ignore_case, start, max_end)?))),
     }
-    thompson(re, text, ignore_case, min_start)
 }
 
-fn finish(node: Node, warnings: Vec<Warning>, has_backref: bool) -> Regex {
+/// `refs` has bit `n - 1` set when the pattern uses `\n`.
+fn finish(node: Node, warnings: Vec<Warning>, refs: u16) -> Regex {
     let node = simplify(node);
     let nullable = is_nullable(&node);
-    let literal = if has_backref { None } else { literal_of(&node) };
-    let (ops, classes) = if literal.is_some() {
-        (Vec::new(), Vec::new())
+    let literal = if refs == 0 { literal_of(&node) } else { None };
+    let loose = if literal.is_some() {
+        Prog::default()
     } else {
-        compile_prog(&node, has_backref)
+        compile_prog(&node, 0)
     };
     Regex {
         literal,
-        ops,
-        classes,
-        has_backref,
+        loose,
+        exact: (refs != 0).then(|| compile_prog(&node, refs)),
         nullable,
         warnings,
+    }
+}
+
+/// Matcher states `node` expands to, counting every copy of a repeated part.
+fn states(node: &Node) -> u64 {
+    match node {
+        Node::Concat(xs) | Node::Alt(xs) => xs
+            .iter()
+            .fold(xs.len() as u64, |sum, x| sum.saturating_add(states(x))),
+        Node::Group { inner, .. } => states(inner).saturating_add(2),
+        Node::Repeat { inner, min, max } => states(inner)
+            .saturating_add(2)
+            .saturating_mul(u64::from(max.unwrap_or(*min).max(1))),
+        _ => 1,
     }
 }
 
@@ -482,11 +510,14 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
     let mut groups: u32 = 0;
     let mut caret_here = true;
     loop {
+        let from = i;
         if ext {
             while i < src.len() && matches!(src[i], b'*' | b'+' | b'?' | b'{') {
                 i += 1;
             }
         }
+        // `(*)`: a `)` straight after a skipped operator is an ordinary character.
+        let skipped = i > from;
         if i >= src.len() {
             return if frames.len() == 1 {
                 Ok(())
@@ -524,7 +555,7 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
             caret_here = true;
             continue;
         }
-        if is_rpar_token(src, i, ext) && (!ext || frames.len() > 1) {
+        if is_rpar_token(src, i, ext) && (!ext || frames.len() > 1) && !skipped {
             if frames.len() == 1 {
                 return Err(ERPAREN);
             }
@@ -538,10 +569,9 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
             }
             frames.last_mut().unwrap().completed = map;
             i += if ext { 1 } else { 2 };
+            // A `{` that opens no interval is a character, which may be repeated too.
             while dup_follows(src, i, ext) {
-                if !apply_regex_dup(src, &mut i, ext)? {
-                    break;
-                }
+                apply_regex_dup(src, &mut i, ext)?;
             }
             caret_here = false;
             continue;
@@ -550,9 +580,7 @@ fn regex_check(src: &[u8], ext: bool) -> Result<(), &'static str> {
         caret_here = false;
         if !anchor {
             while dup_follows(src, i, ext) {
-                if !apply_regex_dup(src, &mut i, ext)? {
-                    break;
-                }
+                apply_regex_dup(src, &mut i, ext)?;
             }
         }
     }
@@ -626,21 +654,21 @@ fn dup_follows(src: &[u8], i: usize, ext: bool) -> bool {
     }
 }
 
-/// `Ok(true)` consumed a real duplication. `Ok(false)` rolled an ERE `{` back
-/// to a literal and left `i` just after that brace.
-fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static str> {
+/// Consumes one duplication. An ERE `{` that opens no interval is a literal,
+/// and `i` is then left just after that brace.
+fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<(), &'static str> {
     if *i >= src.len() {
-        return Ok(false);
+        return Ok(());
     }
     if src[*i] == b'*' || (ext && (src[*i] == b'+' || src[*i] == b'?')) {
         *i += 1;
-        return Ok(true);
+        return Ok(());
     }
     if !ext && src[*i] == b'\\' {
         let c = src.get(*i + 1).copied();
         if c == Some(b'+') || c == Some(b'?') {
             *i += 2;
-            return Ok(true);
+            return Ok(());
         }
         if c == Some(b'{') {
             return regex_brace(src, i, false);
@@ -649,10 +677,10 @@ fn apply_regex_dup(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'stati
     if ext && src[*i] == b'{' {
         return regex_brace(src, i, true);
     }
-    Ok(false)
+    Ok(())
 }
 
-fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static str> {
+fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<(), &'static str> {
     let after_open = *i + if ext { 1 } else { 2 };
     *i = after_open;
     let (start, stop1) = fetch_num(src, i, ext);
@@ -672,7 +700,7 @@ fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static st
     if start == -2 || end == -2 {
         if ext {
             *i = after_open;
-            return Ok(false);
+            return Ok(());
         }
         return Err(if stop == Stop::End { EBRACE } else { BADBR });
     }
@@ -683,7 +711,7 @@ fn regex_brace(src: &[u8], i: &mut usize, ext: bool) -> Result<bool, &'static st
     if big > DUP_MAX {
         return Err(ESIZE);
     }
-    Ok(true)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -808,14 +836,14 @@ struct Lx<'a> {
     warnings: Vec<Warning>,
 }
 
-type ParseOut = (Node, Vec<Warning>, bool);
+type ParseOut = (Node, Vec<Warning>, u16);
 type LexOut = (Vec<Tok>, Vec<Warning>);
 type DfaFail = (Vec<Warning>, &'static str);
 
 fn dfa_parse(src: &[u8], ext: bool) -> Result<ParseOut, DfaFail> {
     let (toks, warnings) = dfa_lex(src, ext)?;
-    let (node, has_backref) = parse_toks(&toks).map_err(|m| (warnings.clone(), m))?;
-    Ok((node, warnings, has_backref))
+    let (node, refs) = parse_toks(&toks).map_err(|m| (warnings.clone(), m))?;
+    Ok((node, warnings, refs))
 }
 
 fn dfa_lex(src: &[u8], ext: bool) -> Result<LexOut, DfaFail> {
@@ -1211,9 +1239,14 @@ struct PFrame {
     group_id: Option<u32>,
     alts: Vec<Node>,
     parts: Vec<Node>,
+    /// Nesting of the last part, and of the deepest one so far.
+    last_depth: usize,
+    depth: usize,
+    /// Some branch has more than one part.
+    joined: bool,
 }
 
-fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
+fn parse_toks(toks: &[Tok]) -> Result<(Node, u16), &'static str> {
     let mut i = 0usize;
     let mut frames = vec![PFrame {
         init: 0,
@@ -1222,9 +1255,12 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
         group_id: None,
         alts: Vec::new(),
         parts: Vec::new(),
+        last_depth: 0,
+        depth: 0,
+        joined: false,
     }];
     let mut groups: u32 = 0;
-    let mut has_backref = false;
+    let mut refs = 0u16;
     loop {
         if i >= toks.len() || matches!(toks[i], Tok::Or | Tok::RPar) {
             if i < toks.len() && matches!(toks[i], Tok::Or) {
@@ -1256,6 +1292,8 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                 {
                     map |= 1u16 << (id - 1);
                 }
+                // The alternation and the branch are nodes of their own, if present.
+                let extra = usize::from(fr.alts.len() > 1) + usize::from(fr.joined);
                 let node = Node::Group {
                     id: fr.group_id.unwrap_or(0),
                     inner: Box::new(mk_alt(fr.alts)),
@@ -1263,6 +1301,7 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                 let parent = frames.last_mut().unwrap();
                 parent.completed = map;
                 parent.parts.push(node);
+                parent.nest(fr.depth + 1 + extra)?;
                 i += 1;
                 continue;
             }
@@ -1272,7 +1311,7 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                 return Err(EPAREN);
             }
             let node = mk_alt(std::mem::take(&mut frames.last_mut().unwrap().alts));
-            return Ok((node, has_backref));
+            return Ok((node, refs));
         }
         match &toks[i] {
             Tok::LPar => {
@@ -1288,6 +1327,9 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                     group_id: Some(groups),
                     alts: Vec::new(),
                     parts: Vec::new(),
+                    last_depth: 0,
+                    depth: 0,
+                    joined: false,
                 });
                 i += 1;
             }
@@ -1299,6 +1341,7 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                     fr.parts.pop().unwrap()
                 };
                 fr.parts.push(apply_quant(base, *min, *max));
+                fr.nest(fr.last_depth + 1)?;
                 i += 1;
             }
             Tok::Back(n) => {
@@ -1307,24 +1350,24 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
                 if fr.completed & bit == 0 {
                     return Err(ESUBREG);
                 }
-                has_backref = true;
-                fr.parts.push(Node::BackRef(*n));
+                refs |= bit;
+                fr.leaf(Node::BackRef(*n));
                 i += 1;
             }
             Tok::Lit(b) => {
-                frames.last_mut().unwrap().parts.push(Node::Lit(*b));
+                frames.last_mut().unwrap().leaf(Node::Lit(*b));
                 i += 1;
             }
             Tok::Any => {
-                frames.last_mut().unwrap().parts.push(Node::Any);
+                frames.last_mut().unwrap().leaf(Node::Any);
                 i += 1;
             }
             Tok::Class(c) => {
-                frames.last_mut().unwrap().parts.push(Node::Class(*c));
+                frames.last_mut().unwrap().leaf(Node::Class(*c));
                 i += 1;
             }
             Tok::Anchor(a) => {
-                frames.last_mut().unwrap().parts.push(Node::Anchor(*a));
+                frames.last_mut().unwrap().leaf(Node::Anchor(*a));
                 i += 1;
             }
             Tok::Or | Tok::RPar => unreachable!(),
@@ -1332,10 +1375,24 @@ fn parse_toks(toks: &[Tok]) -> Result<(Node, bool), &'static str> {
     }
 }
 
+impl PFrame {
+    fn leaf(&mut self, node: Node) {
+        self.parts.push(node);
+        self.last_depth = 0;
+    }
+
+    fn nest(&mut self, depth: usize) -> Result<(), &'static str> {
+        self.last_depth = depth;
+        self.depth = self.depth.max(depth);
+        if depth > DEPTH_LIMIT { Err(STACK) } else { Ok(()) }
+    }
+}
+
 fn take_branch(fr: &mut PFrame) -> Node {
     if let Some(acc) = fr.pending.take() {
         fr.completed |= acc;
     }
+    fr.joined |= fr.parts.len() > 1;
     concat(std::mem::take(&mut fr.parts))
 }
 
@@ -1483,26 +1540,25 @@ fn find_lit(hay: &[u8], pat: &[u8], ignore_case: bool, min_start: usize) -> Opti
 
 // --- compiler ----------------------------------------------------------------
 
-struct Comp {
+#[derive(Default)]
+struct Prog {
     ops: Vec<Op>,
     classes: Vec<Class>,
-    has_backref: bool,
-    in_counter: bool,
+    /// Groups to capture, one bit each. Zero compiles `\n` as `.*`.
+    refs: u16,
 }
 
-fn compile_prog(node: &Node, has_backref: bool) -> (Vec<Op>, Vec<Class>) {
-    let mut c = Comp {
-        ops: Vec::new(),
-        classes: Vec::new(),
-        has_backref,
-        in_counter: false,
+fn compile_prog(node: &Node, refs: u16) -> Prog {
+    let mut c = Prog {
+        refs,
+        ..Prog::default()
     };
     c.compile(node);
     c.ops.push(Op::Match);
-    (c.ops, c.classes)
+    c
 }
 
-impl Comp {
+impl Prog {
     fn here(&self) -> u32 {
         self.ops.len() as u32
     }
@@ -1523,9 +1579,11 @@ impl Comp {
                 self.emit(Op::Any);
             }
             Node::Class(class) => {
-                let idx = self.classes.len() as u32;
-                self.classes.push(*class);
-                self.emit(Op::Class(idx));
+                // Copies of a repeated class share one entry.
+                if self.classes.last() != Some(class) {
+                    self.classes.push(*class);
+                }
+                self.emit(Op::Class(self.classes.len() as u32 - 1));
             }
             Node::Anchor(a) => {
                 self.emit(Op::Anchor(*a));
@@ -1538,7 +1596,7 @@ impl Comp {
             Node::Alt(xs) => self.compile_alt(xs),
             Node::Repeat { inner, min, max } => self.compile_rep(inner, *min, *max),
             Node::Group { id, inner } => {
-                if self.has_backref && *id <= 9 {
+                if *id <= 9 && self.refs & (1 << (id - 1)) != 0 {
                     self.emit(Op::Save((id - 1) as u8 * 2));
                     self.compile(inner);
                     self.emit(Op::Save((id - 1) as u8 * 2 + 1));
@@ -1546,6 +1604,7 @@ impl Comp {
                     self.compile(inner);
                 }
             }
+            Node::BackRef(_) if self.refs == 0 => self.emit_star(&Node::Any),
             Node::BackRef(n) => {
                 self.emit(Op::BackRef(*n));
             }
@@ -1589,102 +1648,37 @@ impl Comp {
     }
 
     fn compile_rep(&mut self, inner: &Node, min: u32, max: Option<u32>) {
-        if let Some(kind) = self.run_kind(inner) {
-            let max_u = max.unwrap_or(u32::MAX);
-            self.emit_run(kind, min, max_u);
-            return;
+        let mut last = self.here();
+        for _ in 0..min {
+            last = self.here();
+            self.compile(inner);
         }
-        match max {
-            None => {
-                for _ in 0..min {
-                    self.compile(inner);
-                }
+        let Some(max) = max else {
+            if min == 0 {
                 self.emit_star(inner);
+            } else {
+                // Loop over the last copy. One more would double nested `+` each time.
+                let split = self.here();
+                self.emit(Op::Split(last, split + 1));
             }
-            Some(maxv) => {
-                let unroll = self.in_counter || maxv <= 32;
-                if unroll {
-                    for _ in 0..min {
-                        self.compile(inner);
-                    }
-                    for _ in min..maxv {
-                        self.emit_opt(inner);
-                    }
-                } else {
-                    self.emit_counted(inner, min, maxv);
-                }
-            }
+            return;
+        };
+        let mut splits = Vec::new();
+        for _ in min..max {
+            splits.push(self.emit(Op::Split(0, 0)));
+            self.compile(inner);
         }
-    }
-
-    fn run_kind(&mut self, node: &Node) -> Option<RunKind> {
-        if self.has_backref && contains_group(node) {
-            return None;
+        let end = self.here();
+        for s in splits {
+            self.ops[s as usize] = Op::Split(s + 1, end);
         }
-        match node {
-            Node::Lit(b) => Some(RunKind::Byte(*b)),
-            Node::Any => Some(RunKind::Any),
-            Node::Class(class) => {
-                let idx = self.classes.len() as u32;
-                self.classes.push(*class);
-                Some(RunKind::Class(idx))
-            }
-            _ => None,
-        }
-    }
-
-    fn emit_run(&mut self, kind: RunKind, min: u32, max: u32) {
-        self.emit(Op::Run { kind, min, max });
     }
 
     fn emit_star(&mut self, inner: &Node) {
         let start = self.emit(Op::Split(0, 0));
         self.compile(inner);
         self.emit(Op::Jump(start));
-        let end = self.here();
-        if let Op::Split(a, b) = &mut self.ops[start as usize] {
-            *a = start + 1;
-            *b = end;
-        }
-    }
-
-    fn emit_opt(&mut self, inner: &Node) {
-        let split = self.emit(Op::Split(0, 0));
-        self.compile(inner);
-        let end = self.here();
-        if let Op::Split(a, b) = &mut self.ops[split as usize] {
-            *a = split + 1;
-            *b = end;
-        }
-    }
-
-    fn emit_counted(&mut self, inner: &Node, min: u32, max: u32) {
-        self.emit(Op::SetRep(0));
-        let loop_pc = self.here();
-        let split = self.emit(Op::RepSplit {
-            min,
-            max,
-            exit_pc: 0,
-        });
-        let was = self.in_counter;
-        self.in_counter = true;
-        self.compile(inner);
-        self.in_counter = was;
-        self.emit(Op::IncRep);
-        self.emit(Op::Jump(loop_pc));
-        let end = self.here();
-        if let Op::RepSplit { exit_pc, .. } = &mut self.ops[split as usize] {
-            *exit_pc = end;
-        }
-    }
-}
-
-fn contains_group(node: &Node) -> bool {
-    match node {
-        Node::Group { .. } => true,
-        Node::Concat(xs) | Node::Alt(xs) => xs.iter().any(contains_group),
-        Node::Repeat { inner, .. } => contains_group(inner),
-        _ => false,
+        self.ops[start as usize] = Op::Split(start + 1, self.here());
     }
 }
 
@@ -1694,165 +1688,76 @@ fn contains_group(node: &Node) -> bool {
 struct Th {
     pc: u32,
     start: usize,
-    rep: u32,
 }
 
-fn thompson(re: &Regex, text: &[u8], ignore_case: bool, min_start: usize) -> Option<(usize, usize)> {
+/// One pass over `text`. Both lists stay sorted by `start`, so the first
+/// thread to reach a state at some position has the leftmost start.
+fn thompson(
+    prog: &Prog,
+    text: &[u8],
+    ignore_case: bool,
+    min_start: usize,
+    max_end: usize,
+) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
-    let mut sched: BTreeMap<usize, Vec<Th>> = BTreeMap::new();
-    let mut pos = min_start;
-    while pos <= text.len() {
-        let incoming = sched.remove(&pos).unwrap_or_default();
-        let mut seeds = incoming;
+    let mut seen = vec![usize::MAX; prog.ops.len()];
+    let mut now: Vec<Th> = Vec::new();
+    let mut next: Vec<Th> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for pos in min_start..=max_end {
         if best.is_none() {
-            seeds.push(Th {
-                pc: 0,
-                start: pos,
-                rep: 0,
-            });
+            now.push(Th { pc: 0, start: pos });
         }
-        if seeds.is_empty() {
-            if best.is_some() {
-                if let Some((&n, _)) = sched.iter().next() {
-                    pos = n;
+        if now.is_empty() {
+            break;
+        }
+        let byte = text[..max_end].get(pos).copied();
+        for th in now.drain(..) {
+            if best.is_some_and(|(start, _)| th.start > start) {
+                break;
+            }
+            stack.push(th.pc);
+            while let Some(pc) = stack.pop() {
+                if std::mem::replace(&mut seen[pc as usize], pos) == pos {
                     continue;
                 }
-                break;
+                let hit = match prog.ops[pc as usize] {
+                    Op::Split(a, b) => {
+                        stack.extend([b, a]);
+                        false
+                    }
+                    Op::Jump(a) => {
+                        stack.push(a);
+                        false
+                    }
+                    Op::Anchor(a) => {
+                        if anchor_ok(a, text, pos) {
+                            stack.push(pc + 1);
+                        }
+                        false
+                    }
+                    Op::Match => {
+                        consider(&mut best, th.start, pos);
+                        false
+                    }
+                    Op::Byte(b) => byte.is_some_and(|c| byte_eq(c, b, ignore_case)),
+                    Op::Any => byte.is_some(),
+                    Op::Class(idx) => {
+                        byte.is_some_and(|c| class_hit(&prog.classes[idx as usize], c, ignore_case))
+                    }
+                    Op::Save(_) | Op::BackRef(_) => unreachable!("only in `exact`"),
+                };
+                if hit {
+                    next.push(Th {
+                        pc: pc + 1,
+                        start: th.start,
+                    });
+                }
             }
-            pos += 1;
-            continue;
         }
-        {
-            let mut vm = Vm {
-                ops: &re.ops,
-                classes: &re.classes,
-                text,
-                ignore_case,
-                best: &mut best,
-                sched: &mut sched,
-            };
-            close(&mut vm, pos, &seeds);
-        }
-        if let Some((bs, _)) = best
-            && sched.is_empty()
-        {
-            // A match exists and nothing can extend an earlier start.
-            let done = seeds.iter().all(|t| bs < t.start);
-            if done && bs < pos {
-                break;
-            }
-        }
-        pos += 1;
+        std::mem::swap(&mut now, &mut next);
     }
     best
-}
-
-struct Vm<'a> {
-    ops: &'a [Op],
-    classes: &'a [Class],
-    text: &'a [u8],
-    ignore_case: bool,
-    best: &'a mut Option<(usize, usize)>,
-    sched: &'a mut BTreeMap<usize, Vec<Th>>,
-}
-
-fn close(vm: &mut Vm<'_>, pos: usize, seeds: &[Th]) {
-    let ops = vm.ops;
-    let classes = vm.classes;
-    let text = vm.text;
-    let ignore_case = vm.ignore_case;
-    let best = &mut *vm.best;
-    let sched = &mut *vm.sched;
-    let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut stack: Vec<Th> = seeds.to_vec();
-    while let Some(th) = stack.pop() {
-        if let Some((bs, _)) = *best
-            && th.start > bs
-        {
-            continue;
-        }
-        if th.pc as usize >= ops.len() {
-            continue;
-        }
-        if let Some(&prev) = seen.get(&(th.pc, th.rep))
-            && prev <= th.start
-        {
-            continue;
-        }
-        seen.insert((th.pc, th.rep), th.start);
-        match ops[th.pc as usize] {
-            Op::Split(a, b) => {
-                stack.push(Th { pc: a, ..th });
-                stack.push(Th { pc: b, ..th });
-            }
-            Op::Jump(a) => stack.push(Th { pc: a, ..th }),
-            Op::Anchor(a) => {
-                if anchor_ok(a, text, pos) {
-                    stack.push(Th { pc: th.pc + 1, ..th });
-                }
-            }
-            Op::SetRep(v) => stack.push(Th {
-                pc: th.pc + 1,
-                rep: v,
-                start: th.start,
-            }),
-            Op::IncRep => stack.push(Th {
-                pc: th.pc + 1,
-                rep: th.rep.saturating_add(1),
-                start: th.start,
-            }),
-            Op::RepSplit { min, max, exit_pc } => {
-                if th.rep >= max {
-                    stack.push(Th { pc: exit_pc, ..th });
-                } else if th.rep >= min {
-                    stack.push(Th { pc: exit_pc, ..th });
-                    stack.push(Th { pc: th.pc + 1, ..th });
-                } else {
-                    stack.push(Th { pc: th.pc + 1, ..th });
-                }
-            }
-            Op::Save(_) => stack.push(Th { pc: th.pc + 1, ..th }),
-            Op::Match => consider(best, th.start, pos),
-            Op::Byte(b) => {
-                if pos < text.len() && byte_eq(text[pos], b, ignore_case) {
-                    schedule(sched, pos + 1, Th { pc: th.pc + 1, ..th });
-                }
-            }
-            Op::Any => {
-                if pos < text.len() {
-                    schedule(sched, pos + 1, Th { pc: th.pc + 1, ..th });
-                }
-            }
-            Op::Class(idx) => {
-                if pos < text.len() && class_hit(&classes[idx as usize], text[pos], ignore_case) {
-                    schedule(sched, pos + 1, Th { pc: th.pc + 1, ..th });
-                }
-            }
-            Op::Run { kind, min, max } => {
-                if min == 0 {
-                    stack.push(Th { pc: th.pc + 1, ..th });
-                }
-                let mut k = 0u32;
-                let mut p = pos;
-                while k < max && p < text.len() && run_hit(kind, classes, text[p], ignore_case) {
-                    p += 1;
-                    k += 1;
-                    if k >= min {
-                        if p == pos {
-                            stack.push(Th { pc: th.pc + 1, ..th });
-                        } else {
-                            schedule(sched, p, Th { pc: th.pc + 1, ..th });
-                        }
-                    }
-                }
-            }
-            Op::BackRef(_) => {}
-        }
-    }
-}
-
-fn schedule(sched: &mut BTreeMap<usize, Vec<Th>>, pos: usize, th: Th) {
-    sched.entry(pos).or_default().push(th);
 }
 
 fn consider(best: &mut Option<(usize, usize)>, start: usize, end: usize) {
@@ -1860,14 +1765,6 @@ fn consider(best: &mut Option<(usize, usize)>, start: usize, end: usize) {
         None => *best = Some((start, end)),
         Some((s, e)) if start < s || (start == s && end > e) => *best = Some((start, end)),
         _ => {}
-    }
-}
-
-fn run_hit(kind: RunKind, classes: &[Class], b: u8, ignore_case: bool) -> bool {
-    match kind {
-        RunKind::Byte(p) => byte_eq(b, p, ignore_case),
-        RunKind::Any => true,
-        RunKind::Class(idx) => class_hit(&classes[idx as usize], b, ignore_case),
     }
 }
 
@@ -1886,165 +1783,76 @@ fn anchor_ok(anc: Anc, text: &[u8], pos: usize) -> bool {
 
 // --- back-reference matcher --------------------------------------------------
 
-type BtKey = (u32, u32, u32, [u32; 18]);
+type Caps = [u32; 18];
 
-struct Backtrack<'a> {
-    re: &'a Regex,
-    text: &'a [u8],
-    ignore_case: bool,
-    memo: HashMap<BtKey, Option<u32>>,
-    busy: HashMap<BtKey, ()>,
-}
-
-fn back_search(
-    re: &Regex,
+/// Longest match that starts at `start`: a search over every reachable
+/// `(state, position, captures)`, with its own stack instead of recursion.
+fn back_longest(
+    prog: &Prog,
     text: &[u8],
     ignore_case: bool,
-    min_start: usize,
-) -> Option<(usize, usize)> {
-    for start in min_start..=text.len() {
-        let mut caps = [u32::MAX; 18];
-        let mut bt = Backtrack {
-            re,
-            text,
-            ignore_case,
-            memo: HashMap::new(),
-            busy: HashMap::new(),
-        };
-        if let Some(end) = explore(&mut bt, 0, start, 0, &mut caps, 0) {
-            return Some((start, end));
-        }
-    }
-    None
-}
-
-fn explore(
-    bt: &mut Backtrack<'_>,
-    pc: u32,
-    pos: usize,
-    rep: u32,
-    caps: &mut [u32; 18],
-    depth: u32,
+    start: usize,
+    max_end: usize,
 ) -> Option<usize> {
-    if depth > 8_000 || pc as usize >= bt.re.ops.len() {
-        return None;
-    }
-    let key = (pc, pos as u32, rep, *caps);
-    if let Some(hit) = bt.memo.get(&key) {
-        return hit.map(|n| n as usize);
-    }
-    if bt.busy.contains_key(&key) {
-        return None;
-    }
-    bt.busy.insert(key, ());
-    let op = bt.re.ops[pc as usize];
-    let result = match op {
-        Op::Match => Some(pos),
-        Op::Jump(a) => explore(bt, a, pos, rep, caps, depth + 1),
-        Op::Split(a, b) => {
-            let left = explore(bt, a, pos, rep, caps, depth + 1);
-            let right = explore(bt, b, pos, rep, caps, depth + 1);
-            max_end(left, right)
-        }
-        Op::Anchor(a) => {
-            if anchor_ok(a, bt.text, pos) {
-                explore(bt, pc + 1, pos, rep, caps, depth + 1)
-            } else {
-                None
-            }
-        }
-        Op::Byte(b) => {
-            if pos < bt.text.len() && byte_eq(bt.text[pos], b, bt.ignore_case) {
-                explore(bt, pc + 1, pos + 1, rep, caps, depth + 1)
-            } else {
-                None
-            }
-        }
-        Op::Any => {
-            if pos < bt.text.len() {
-                explore(bt, pc + 1, pos + 1, rep, caps, depth + 1)
-            } else {
-                None
-            }
-        }
-        Op::Class(idx) => {
-            if pos < bt.text.len() && class_hit(&bt.re.classes[idx as usize], bt.text[pos], bt.ignore_case)
-            {
-                explore(bt, pc + 1, pos + 1, rep, caps, depth + 1)
-            } else {
-                None
-            }
-        }
-        Op::Save(slot) => {
-            let old = caps[slot as usize];
-            caps[slot as usize] = pos as u32;
-            let hit = explore(bt, pc + 1, pos, rep, caps, depth + 1);
-            caps[slot as usize] = old;
-            hit
-        }
-        Op::BackRef(n) => {
-            let s = caps[(n as usize - 1) * 2];
-            let e = caps[(n as usize - 1) * 2 + 1];
-            if s == u32::MAX || e == u32::MAX || e < s {
-                None
-            } else {
-                let s = s as usize;
-                let e = e as usize;
-                let nlen = e - s;
-                if pos + nlen <= bt.text.len()
-                    && eq_cap(&bt.text[s..e], &bt.text[pos..pos + nlen], bt.ignore_case)
-                {
-                    explore(bt, pc + 1, pos + nlen, rep, caps, depth + 1)
-                } else {
-                    None
+    // `text` with its end is only for the anchors.
+    let readable = &text[..max_end];
+    let mut best = None;
+    let mut seen: HashSet<(u32, usize, Caps)> = HashSet::new();
+    let mut stack = vec![(0u32, start, [u32::MAX; 18])];
+    while let Some((pc, pos, mut caps)) = stack.pop() {
+        let step = match prog.ops[pc as usize] {
+            Op::Match => {
+                best = best.max(Some(pos));
+                if pos == max_end {
+                    break;
                 }
+                None
             }
-        }
-        Op::Run { kind, min, max } => {
-            let mut best = None;
-            if min == 0 {
-                best = explore(bt, pc + 1, pos, rep, caps, depth + 1);
+            Op::Jump(a) => {
+                stack.push((a, pos, caps));
+                None
             }
-            let mut k = 0u32;
-            let mut p = pos;
-            while k < max
-                && p < bt.text.len()
-                && run_hit(kind, &bt.re.classes, bt.text[p], bt.ignore_case)
-            {
-                p += 1;
-                k += 1;
-                if k >= min {
-                    best = max_end(best, explore(bt, pc + 1, p, rep, caps, depth + 1));
+            // Every loop and every join of two paths leads to a `Split`,
+            // so remembering those alone is enough.
+            Op::Split(a, b) => {
+                if seen.insert((pc, pos, caps)) {
+                    stack.push((b, pos, caps));
+                    stack.push((a, pos, caps));
                 }
+                None
             }
-            best
-        }
-        Op::SetRep(v) => explore(bt, pc + 1, pos, v, caps, depth + 1),
-        Op::IncRep => explore(bt, pc + 1, pos, rep.saturating_add(1), caps, depth + 1),
-        Op::RepSplit { min, max, exit_pc } => {
-            if rep >= max {
-                explore(bt, exit_pc, pos, rep, caps, depth + 1)
-            } else if rep >= min {
-                let a = explore(bt, exit_pc, pos, rep, caps, depth + 1);
-                let b = explore(bt, pc + 1, pos, rep, caps, depth + 1);
-                max_end(a, b)
-            } else {
-                explore(bt, pc + 1, pos, rep, caps, depth + 1)
+            Op::Anchor(a) => anchor_ok(a, text, pos).then_some(0),
+            Op::Save(slot) => {
+                caps[slot as usize] = pos as u32;
+                Some(0)
             }
+            Op::BackRef(n) => {
+                let slot = (n as usize - 1) * 2;
+                // An unset or reopened group has no text to compare with.
+                readable
+                    .get(caps[slot] as usize..caps[slot + 1] as usize)
+                    .filter(|cap| {
+                        readable[pos..]
+                            .get(..cap.len())
+                            .is_some_and(|here| eq_cap(cap, here, ignore_case))
+                    })
+                    .map(<[u8]>::len)
+            }
+            Op::Byte(b) => readable
+                .get(pos)
+                .is_some_and(|&c| byte_eq(c, b, ignore_case))
+                .then_some(1),
+            Op::Any => (pos < max_end).then_some(1),
+            Op::Class(idx) => readable
+                .get(pos)
+                .is_some_and(|&c| class_hit(&prog.classes[idx as usize], c, ignore_case))
+                .then_some(1),
+        };
+        if let Some(len) = step {
+            stack.push((pc + 1, pos + len, caps));
         }
-    };
-    bt.busy.remove(&key);
-    bt.memo.insert(key, result.map(|n| n as u32));
-    result
-}
-
-fn max_end(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
-        (Some(x), None) => Some(x),
-        (None, Some(y)) => Some(y),
-        (None, None) => None,
     }
+    best
 }
 
 fn eq_cap(cap: &[u8], text: &[u8], ignore_case: bool) -> bool {
@@ -2089,6 +1897,11 @@ mod tests {
         assert_eq!(err("\\", false), EESCAPE);
         assert_eq!(err("\\(a\\)\\2", false), ESUBREG);
         assert_eq!(err("(", true), EPAREN);
+        assert_eq!(err("(+)", true), EPAREN);
+        assert_eq!(err("(a|*)", true), EPAREN);
+        // Here the `+` repeats a literal `{`.
+        assert!(hit("(b {+)", true, "b {{"));
+        assert!(hit("((b){+)", true, "b{"));
         assert_eq!(err("a{2,1}", true), BADBR);
         assert_eq!(err("\\", true), EESCAPE);
     }
@@ -2198,6 +2011,74 @@ mod tests {
         assert_eq!(span("a\\.b", false, false, "axb"), None);
         assert_eq!(span("B", false, true, "abc"), Some((1, 2)));
         assert_eq!(span("\\w\\+", false, false, "word"), Some((0, 4)));
+    }
+
+    #[test]
+    fn long_lines_and_loops_stay_linear() {
+        // Each of these used to queue every end of every run: gigabytes for one line.
+        let text = vec![b'a'; 20_000];
+        for pat in [".*x", ".*.*x", "a*a*a*x", "(a*)*x", "a{2,}x", "a{1,200}x"] {
+            let re = compile(pat.as_bytes(), true).unwrap();
+            assert!(!is_match(&re, &text, false), "{pat}");
+        }
+        // Nested `+` must not double the program at each level.
+        let pat = format!("{}a{}", "(".repeat(60), "b?)+".repeat(60));
+        let re = compile(pat.as_bytes(), true).unwrap();
+        assert_eq!(leftmost_longest(&re, b"xaab", false), Some((1, 4)));
+    }
+
+    #[test]
+    fn repeat_counts_keep_their_bounds() {
+        assert_eq!(span("(ab){2,3}", true, false, "abababab"), Some((0, 6)));
+        assert_eq!(span("(ab){2,}", true, false, "xabababab"), Some((1, 9)));
+        assert_eq!(span("(ab){2,}", true, false, "ab"), None);
+        assert_eq!(span("(ab){40,50}c", true, false, &("ab".repeat(39) + "c")), None);
+        assert_eq!(span("([ab]c){0,2}d", true, false, "acbcacd"), Some((2, 7)));
+        assert_eq!(span("x(a?){3}y", true, false, "xaaay"), Some((0, 5)));
+        assert_eq!(span("x(a?){3}y", true, false, "xaaaay"), None);
+    }
+
+    #[test]
+    fn back_reference_search_has_no_depth_limit() {
+        // 8,000 steps used to end the search and report no match.
+        let text = "ab".repeat(20_000) + "c";
+        assert!(hit(r"^(ab)*\1c$", true, &text));
+        assert!(!hit(r"^(ab)*\1d$", true, &text));
+        assert_eq!(span(r"(a)(b)?\1", true, false, "abab"), Some((0, 3)));
+        assert_eq!(span(r"(a*)*\1b", true, false, "aaab"), Some((0, 4)));
+        assert_eq!(span(r"(.).*\1", true, true, "xAba"), Some((1, 4)));
+    }
+
+    #[test]
+    fn a_limited_match_keeps_the_real_anchors() {
+        let within = |pat: &str, text: &str, max_end| {
+            let re = compile(pat.as_bytes(), true).unwrap();
+            leftmost_longest_within(&re, text.as_bytes(), false, 0, max_end)
+        };
+        assert_eq!(within("aa$|aab", "aabc", 3), Some((0, 3)));
+        assert_eq!(within("aa$|aab", "aabc", 2), None);
+        assert_eq!(within(r"a+\>|a", "aab", 2), Some((0, 1)));
+        assert_eq!(within("ab", "ab", 1), None);
+        assert_eq!(within(r"(a)\1*", "aaaa", 3), Some((0, 3)));
+        assert_eq!(within(r"(a)\1$", "aaa", 2), None);
+    }
+
+    #[test]
+    fn oversized_patterns_are_errors() {
+        assert_eq!(err("(((ab){1000,}){1000,}){1000,}", true), EXHAUSTED);
+        assert_eq!(err(r"((a)\2{1000}){1000}{1000}", true), EXHAUSTED);
+        let deep = || {
+            assert_eq!(err(&format!("a{}", "*".repeat(100_000)), true), STACK);
+            let stars = format!("{}a{}", "(x|b".repeat(9000), ")*".repeat(9000));
+            assert_eq!(err(&stars, true), STACK);
+            // A long pattern is fine as long as nothing in it multiplies.
+            assert!(!hit(&"a".repeat(600_000), true, "a"));
+            assert!(hit(&"(a*|[bc])".repeat(150_000), true, "b"));
+            // Many parts side by side are not deep.
+            assert!(hit(&"a*b|".repeat(20_000), true, "b"));
+        };
+        let big = std::thread::Builder::new().stack_size(64 << 20);
+        big.spawn(deep).unwrap().join().unwrap();
     }
 
     #[test]
