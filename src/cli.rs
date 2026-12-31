@@ -147,6 +147,9 @@ pub(crate) struct Cfg {
 pub(crate) struct Run {
     pub(crate) matched: bool,
     pub(crate) had_error: bool,
+    /// A line was selected, so context from here on is set apart from it,
+    /// even when it comes from another file.
+    pub(crate) group_open: bool,
 }
 
 pub(crate) fn dispatch(args: &[OsString]) -> i32 {
@@ -192,6 +195,7 @@ pub(crate) fn drive<S: AsRef<OsStr>>(
     let mut run = Run {
         matched: false,
         had_error: false,
+        group_open: false,
     };
     let files = cfg.files.clone();
     let mut job = Job {
@@ -264,7 +268,7 @@ impl Write for Stdout<'_> {
 }
 
 fn skip_operands(cfg: &Cfg) -> bool {
-    if cfg.files_without_match {
+    if cfg.files_without_match && !cfg.quiet {
         return false;
     }
     if cfg.max_count == Some(0) {
