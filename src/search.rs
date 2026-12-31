@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 
 use crate::cli::{BinaryMode, Cfg, Run};
 use crate::output::{
@@ -17,7 +19,7 @@ pub(crate) struct SearchOut<'a> {
 }
 
 struct Scan<'a> {
-    name: &'a str,
+    name: &'a OsStr,
     show_name: bool,
     cfg: &'a Cfg,
     compiled: &'a [regex::Regex],
@@ -37,7 +39,7 @@ enum Step {
 }
 
 pub(crate) fn search_reader<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     reader: R,
     cfg: &Cfg,
@@ -70,7 +72,7 @@ pub(crate) fn search_reader<R: Read>(
 }
 
 fn search_by_line<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     reader: R,
     cfg: &Cfg,
@@ -114,7 +116,7 @@ fn search_by_line<R: Read>(
 }
 
 fn search_by_buffer<R: Read>(
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     mut reader: R,
     cfg: &Cfg,
@@ -176,7 +178,7 @@ fn search_by_buffer<R: Read>(
     finish_scan(&scan, out)
 }
 
-fn make_ctx<'a>(name: &'a str, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'a>> {
+fn make_ctx<'a>(name: &'a OsStr, show_name: bool, cfg: &'a Cfg) -> Option<CtxOut<'a>> {
     if !(cfg.context
         && !cfg.count
         && !cfg.quiet
@@ -209,8 +211,10 @@ fn zap_nuls(buf: &mut [u8]) {
     }
 }
 
-fn binary_message(out: &mut SearchOut<'_>, name: &str) {
-    let _ = writeln!(out.stderr, "{}: {name}: binary file matches", out.prog);
+fn binary_message(out: &mut SearchOut<'_>, name: &OsStr) {
+    let _ = write!(out.stderr, "{}: ", out.prog);
+    let _ = out.stderr.write_all(name.as_bytes());
+    let _ = writeln!(out.stderr, ": binary file matches");
 }
 
 fn on_line(
@@ -372,7 +376,7 @@ fn finish_scan(scan: &Scan<'_>, out: &mut SearchOut<'_>) -> io::Result<()> {
 /// selected line. `-q` keeps the read-ahead. `-l` and `-L` with `-m` read on
 /// to EOF. In-process tests do not run as `grep`, so they do not touch fd 0.
 fn settle_stdin<R: Read>(
-    name: &str,
+    name: &OsStr,
     cfg: &Cfg,
     scan: &Scan<'_>,
     read_total: u64,
@@ -418,7 +422,7 @@ fn rewind_stdin(overread: u64) {
     let Ok(back) = i64::try_from(overread) else {
         return;
     };
-    let Some(argv0) = std::env::args().next() else {
+    let Some(argv0) = std::env::args_os().next() else {
         return;
     };
     if std::path::Path::new(&argv0)
@@ -441,7 +445,7 @@ fn rewind_stdin(overread: u64) {
 /// `-I` saw a NUL. Lines already printed stay. This file adds no match.
 fn finish_without_match(
     cfg: &Cfg,
-    name: &str,
+    name: &OsStr,
     show_name: bool,
     out: &mut SearchOut<'_>,
     run: &mut Run,
@@ -470,7 +474,7 @@ fn scan_suppressed<R: Read>(
     compiled: &[regex::Regex],
     out: &mut SearchOut<'_>,
     run: &mut Run,
-    name: &str,
+    name: &OsStr,
 ) -> io::Result<()> {
     let mut chunk = vec![0u8; GOOD_READ];
     loop {
@@ -561,7 +565,7 @@ fn next_span(
     let mut best: Option<(usize, usize)> = None;
     if cfg.fixed {
         for pat in &cfg.patterns {
-            if let Some(span) = literal_from(line, pat.text.as_bytes(), cfg.ignore_case, from) {
+            if let Some(span) = literal_from(line, &pat.text, cfg.ignore_case, from) {
                 best = prefer_span(best, span);
             }
         }
@@ -621,7 +625,7 @@ fn line_selected(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
     } else if cfg.fixed {
         cfg.patterns
             .iter()
-            .any(|pat| literal_contains(line, pat.text.as_bytes(), cfg.ignore_case))
+            .any(|pat| literal_contains(line, &pat.text, cfg.ignore_case))
     } else {
         compiled
             .iter()
@@ -636,7 +640,7 @@ fn covers_line(line: &[u8], cfg: &Cfg, compiled: &[regex::Regex]) -> bool {
         return cfg
             .patterns
             .iter()
-            .any(|pat| literal_eq(line, pat.text.as_bytes(), cfg.ignore_case));
+            .any(|pat| literal_eq(line, &pat.text, cfg.ignore_case));
     }
     compiled
         .iter()
@@ -742,7 +746,7 @@ fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)
         let mut best: Option<(usize, usize)> = None;
         let mut matched_here = false;
         for pat in &cfg.patterns {
-            let Some((start, end)) = literal_at(line, pat.text.as_bytes(), cfg.ignore_case, pos)
+            let Some((start, end)) = literal_at(line, &pat.text, cfg.ignore_case, pos)
             else {
                 continue;
             };
@@ -760,7 +764,7 @@ fn next_fixed_word(line: &[u8], from: usize, cfg: &Cfg) -> Option<(usize, usize)
         }
         let mut later: Option<usize> = None;
         for pat in &cfg.patterns {
-            if let Some((start, _)) = literal_from(line, pat.text.as_bytes(), cfg.ignore_case, pos)
+            if let Some((start, _)) = literal_from(line, &pat.text, cfg.ignore_case, pos)
                 && (later.is_none() || start < later.unwrap())
             {
                 later = Some(start);
@@ -890,9 +894,9 @@ pub(crate) fn parse_max_count_short(
     let raw = if rest.is_empty() {
         crate::cli::need_val(None, ps, "m", stderr)?
     } else {
-        rest.to_string()
+        rest.into()
     };
-    set_max_count(ps, &raw, stderr)
+    set_max_count(ps, &raw.to_string_lossy(), stderr)
 }
 
 pub(crate) fn parse_max_count_long(
@@ -902,7 +906,7 @@ pub(crate) fn parse_max_count_long(
     stderr: &mut dyn Write,
 ) -> Result<(), i32> {
     let raw = if let Some(v) = inline {
-        v.to_string()
+        v.into()
     } else if ps.i + 1 >= ps.args.len() {
         let name = ps.name;
         let _ = writeln!(stderr, "{name}: option '--max-count' requires an argument");
@@ -912,7 +916,7 @@ pub(crate) fn parse_max_count_long(
         ps.i += 1;
         ps.args[ps.i].clone()
     };
-    set_max_count(ps, &raw, stderr)
+    set_max_count(ps, &raw.to_string_lossy(), stderr)
 }
 
 /// `-z` is not implemented. Reject it as an unknown short option, and do not
